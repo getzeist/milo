@@ -799,6 +799,44 @@ s.on("error", () => console.log("refused"));`,
     }),
 );
 
+// "untrusted steps cannot read Milo's tokens" keeps Milo's home under /tmp, which Linux's sandbox replaces with an empty
+// tmpfs, so it passes on Linux even when a masking rule is gone. Check the rules directly.
+test.if(process.platform === "linux")(
+  "the Linux sandbox masks Milo's secrets and runtime dir and hides other processes",
+  () =>
+    temporary("milo-masks-", async (temp) => {
+      const folder = await realpath(temp);
+      const realHome = join(folder, "real-home");
+      const runtimeDir = join(folder, "runtime");
+      const clone = join(folder, "clone");
+      const plain = join(folder, "plain");
+      const home = join(folder, "home");
+      // Listed here, not read from secretDirs, so dropping an entry there fails this test.
+      const secrets = [".ssh", ".aws", ".config/gh", ".codex", ".claude"].map(
+        (dir) => join(realHome, dir),
+      );
+      for (const dir of [...secrets, runtimeDir, join(clone, ".git"), plain])
+        await mkdir(dir, { recursive: true });
+      // A child process, because Bun's homedir() ignores later changes to process.env.HOME.
+      const script = `import { confine } from ${JSON.stringify(join(import.meta.dir, "../src/process.ts"))};
+console.log(JSON.stringify([${JSON.stringify(clone)}, ${JSON.stringify(plain)}].map((root) => confine(["true"], root, ${JSON.stringify(home)}, root))));`;
+      const [inClone, inPlain]: [Argv, Argv] = JSON.parse(
+        await command([process.execPath, "-e", script], {
+          env: { HOME: realHome, XDG_RUNTIME_DIR: runtimeDir },
+        }),
+      );
+      const has = (argv: Argv, ...args: string[]) =>
+        argv.some((_, i) => args.every((arg, j) => argv[i + j] === arg));
+      for (const dir of [...secrets, runtimeDir])
+        expect(has(inClone, "--tmpfs", dir)).toBeTrue();
+      expect(inClone).toContain("--unshare-pid");
+      const git = join(clone, ".git");
+      expect(has(inClone, "--ro-bind", git, git)).toBeTrue();
+      // bwrap refuses to bind a missing path, so a folder without .git must not name one.
+      expect(inPlain).not.toContain(join(plain, ".git"));
+    }),
+);
+
 // zeist's tests build sites under their own bubblewrap, which must start inside Milo's.
 test.if(process.platform === "linux")(
   "untrusted steps can start a nested bubblewrap sandbox",
