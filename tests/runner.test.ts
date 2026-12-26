@@ -618,7 +618,8 @@ test("systemPackages install only where the action sets MILO_APT_ARCHIVES: insta
     };
     const download = [
       "apt-get update",
-      `apt-get install --yes --no-install-recommends --fix-broken -o Dir::Cache::Archives=${debs} ffmpeg`,
+      `apt-get install --yes --no-install-recommends --fix-broken -o Dir::Cache::Archives=${debs}`,
+      `apt-get install --yes --no-install-recommends -o Dir::Cache::Archives=${debs} ffmpeg`,
     ];
     // Milo's own task runs inherit the action's MILO_APT_ARCHIVES.
     const env = {
@@ -643,13 +644,71 @@ test("systemPackages install only where the action sets MILO_APT_ARCHIVES: insta
       expect(await run({})).toEqual([
         `dpkg -i ${join(debs, "ffmpeg_7.1_amd64.deb")}`,
       ]);
-      // A cached file dpkg can't install (a missing dependency) falls back to the archive.
+      // When dpkg can't install from the cache, repair what it left half-installed, then use the archive.
       expect(await run({ DPKG: "fail" })).toEqual([
         `dpkg -i ${join(debs, "ffmpeg_7.1_amd64.deb")}`,
+        `dpkg -i -G ${join(debs, "ffmpeg_7.0_amd64.deb")} ${join(debs, "ffmpeg_7.1_amd64.deb")}`,
         ...download,
       ]);
     });
   }));
+// Real dpkg on its own root folder, so it needs no privileges and leaves the machine alone.
+test.skipIf(!Bun.which("dpkg-deb"))(
+  "a cached package installs with its cached dependencies, without the archive, and keeps its log",
+  () =>
+    temporary("milo-dpkg-", async (folder) => {
+      const root = join(folder, "root");
+      const debs = join(folder, "debs");
+      const logs = join(folder, "logs");
+      await mkdir(debs);
+      await mkdir(join(root, "var/lib/dpkg/updates"), { recursive: true });
+      await mkdir(join(root, "var/lib/dpkg/info"));
+      await Bun.write(join(root, "var/lib/dpkg/status"), "");
+      const build = async (name: string, version: string, extra = "") => {
+        const source = join(folder, `${name}-${version}`);
+        await Bun.write(
+          join(source, "DEBIAN/control"),
+          `Package: ${name}\nVersion: ${version}\nArchitecture: all\nMaintainer: test\nDescription: test\n${extra}`,
+        );
+        await chmod(join(source, "DEBIAN"), 0o755);
+        await command([
+          "dpkg-deb",
+          "--build",
+          source,
+          join(debs, `${name}_${version}_all.deb`),
+        ]);
+      };
+      await build("milo-app", "1", "Depends: milo-lib (>= 2)\n");
+      // The folder can hold two versions; 10 sorts before 2, and the older must not replace the newer.
+      await build("milo-lib", "10");
+      await build("milo-lib", "2");
+      await Bun.write(
+        join(folder, "sudo"),
+        `#!/bin/sh\n[ "$1" = dpkg ] || { echo "reached the archive: $*"; exit 1; }\nshift\nexec dpkg --root='${root}' --log=/dev/null --force-not-root --force-bad-path "$@"\n`,
+      );
+      await chmod(join(folder, "sudo"), 0o755);
+      await withEnv(
+        {
+          PATH: `${folder}:${process.env.PATH}`,
+          MILO_APT_ARCHIVES: debs,
+          MILO_LOG_DIR: logs,
+        },
+        () => installPackages(["milo-app"]),
+      );
+      expect(
+        await command([
+          "dpkg-query",
+          `--admindir=${join(root, "var/lib/dpkg")}`,
+          "-W",
+        ]),
+      ).toBe("milo-app\t1\nmilo-lib\t10");
+      const [log] = [...new Bun.Glob("*.log").scanSync(logs)];
+      assert(log);
+      expect(await Bun.file(join(logs, log)).text()).toContain(
+        "Installed from the cache: milo-app",
+      );
+    }),
+);
 test.skipIf(nestedSandboxDenied)(
   "untrusted steps cannot read Milo's tokens or write outside the clone",
   () =>

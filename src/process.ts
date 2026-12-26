@@ -296,7 +296,11 @@ export async function installPackages(packages: string[] = []): Promise<void> {
       archives,
       ...packages,
     ],
-    { timeoutSeconds: 1800, label: "apt-get install" },
+    {
+      timeoutSeconds: 1800,
+      label: "apt-get install",
+      logFile: keptLog("apt-get install"),
+    },
   );
   const seconds = (performance.now() - started) / 1000;
   console.log(
